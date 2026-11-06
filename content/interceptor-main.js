@@ -37,27 +37,139 @@
   let rulesLoaded = false;
   const queuedRegistrations = [];
 
+  // Preserve native Function.prototype.toString appearance ("[native code]")
+  // for sites that verify Function.prototype.toString.call(f.registerTool).
+  // Same-realm patch; cross-realm about:blank iframes are out of scope.
+  const nativeFunctionStrings = new WeakMap();
+  const proxyToTarget = new WeakMap();
+  const injectedToolsByHost = new WeakMap();
+  const objectProto = Object.prototype;
+  const getNativeString = WeakMap.prototype.get.bind(nativeFunctionStrings);
+  const origToStringCall = Function.prototype.call.bind(Function.prototype.toString);
+
+  function unwrapProxy(obj) {
+    return proxyToTarget.get(obj) || obj;
+  }
+
+  function markAsNative(fn, name, length, str) {
+    if (typeof fn !== 'function') return fn;
+    if (typeof name === 'string') {
+      try {
+        Object.defineProperty(fn, 'name', { value: name, configurable: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof length === 'number' && fn.length !== length) {
+      try {
+        Object.defineProperty(fn, 'length', { value: length, configurable: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    nativeFunctionStrings.set(
+      fn,
+      str !== undefined ? str : `function ${name || fn.name || ''}() { [native code] }`,
+    );
+    return fn;
+  }
+
+  const wrappedFunctionToString = {
+    toString() {
+      const str = getNativeString(this);
+      return str !== undefined ? str : origToStringCall(this);
+    },
+  }.toString;
+  markAsNative(wrappedFunctionToString, 'toString');
+  try {
+    Object.defineProperty(Function.prototype, 'toString', { value: wrappedFunctionToString });
+  } catch {
+    /* ignore */
+  }
+
+  function safeGetHostProperty(hostObj, propName) {
+    if (!hostObj) return null;
+    try {
+      return hostObj[propName] || null;
+    } catch {
+      return null;
+    }
+  }
+
+  const modelContextProto = (window.ModelContext && window.ModelContext.prototype) || null;
+  const origModelContextRegisterTool =
+    (modelContextProto &&
+      typeof modelContextProto.registerTool === 'function' &&
+      modelContextProto.registerTool) ||
+    null;
+
+  function isNativeModelContext(obj) {
+    return Boolean(
+      modelContextProto &&
+      obj &&
+      typeof obj === 'object' &&
+      objectProto.isPrototypeOf.call(modelContextProto, obj),
+    );
+  }
+
+  const nativeDocModelContext = safeGetHostProperty(document, 'modelContext');
+  const nativeNavModelContext = safeGetHostProperty(window.navigator, 'modelContext');
+  const nativeModelContext = nativeDocModelContext || nativeNavModelContext;
+
+  function handleAsyncRejection(value, onError) {
+    if (value && typeof value.then === 'function') {
+      value.then(undefined, onError || (() => {}));
+    }
+  }
+
+  function resolveRegisterMethod(target, prop) {
+    if (!target || typeof target !== 'object') return null;
+    if (
+      isNativeModelContext(target) &&
+      prop === 'registerTool' &&
+      origModelContextRegisterTool &&
+      (!Object.hasOwn(target, 'registerTool') ||
+        target.registerTool === modelContextProto.registerTool)
+    ) {
+      return origModelContextRegisterTool;
+    }
+    const fn = target[prop];
+    return typeof fn === 'function' ? fn : null;
+  }
+
+  function forwardRegistration(target, prop, res, args) {
+    const fn = resolveRegisterMethod(target, prop);
+    return fn ? fn.call(target, res, ...args.slice(typeof args[0] === 'string' ? 2 : 1)) : res;
+  }
+
+  function handleRegisterCall(target, prop, args) {
+    if (!rulesLoaded) {
+      queuedRegistrations.push({ type: 'proxy', target, prop, args });
+      return;
+    }
+    const res = registerSingleTool(args[0], args[1]);
+    if (res === false) {
+      return false;
+    }
+    return forwardRegistration(target, prop, res, args);
+  }
+
   function flushQueuedRegistrations() {
     while (queuedRegistrations.length > 0) {
       const q = queuedRegistrations.shift();
       if (q.type === 'proxy') {
         const res = registerSingleTool(q.args[0], q.args[1]);
-        if (typeof q.target[q.prop] === 'function' && res !== false) {
+        if (res !== false) {
           try {
-            q.target[q.prop].apply(q.target, [res, q.args[1]]);
+            handleAsyncRejection(forwardRegistration(q.target, q.prop, res, q.args));
           } catch {
             /* ignore */
           }
         }
-      } else if (q.type === 'prototype') {
-        const res = registerSingleTool(q.args[0], q.args[1]);
-        if (res !== false && q.origRegisterTool) {
-          q.origRegisterTool.call(q.thisObj, res);
-        }
       } else if (q.type === 'event') {
         const res = registerSingleTool(q.event.detail);
         if (res !== false) {
-          originalDispatchEvent.apply(q.thisObj, [q.event]);
+          originalDispatchEvent.apply(unwrapProxy(q.thisObj), [q.event]);
         }
       }
     }
@@ -79,22 +191,6 @@
     }
   }
   loadCachedRulesSynchronously();
-
-  function safeGetHostProperty(hostObj, propName) {
-    if (!hostObj) return {};
-    try {
-      const desc = Object.getOwnPropertyDescriptor(hostObj, propName);
-      if (desc && typeof desc.get === 'function') {
-        if (hostObj === document) return desc.get.call(document) || {};
-        if (hostObj === window.navigator) return desc.get.call(window.navigator) || {};
-        if (hostObj === window) return desc.get.call(window) || {};
-        return {};
-      }
-      return hostObj[propName] || {};
-    } catch {
-      return {};
-    }
-  }
 
   // --- Pattern Matcher & Evaluator Primitives ---
   function globToRegex(pattern) {
@@ -159,11 +255,11 @@
       ...tool,
       name: String(tool.name),
       description: tool.description ? String(tool.description) : '',
-      window: window,
     };
 
     const logs = [];
     let isModified = false;
+    let schemaCloned = false;
 
     const matchingGroups = (originGroups || []).filter((group) => {
       if (group.disabled) return false;
@@ -246,9 +342,9 @@
               currentTool.inputSchema.properties &&
               currentTool.inputSchema.properties[rule.targetParam]
             ) {
-              if (!currentTool.__schemaCloned) {
+              if (!schemaCloned) {
                 currentTool.inputSchema = JSON.parse(JSON.stringify(currentTool.inputSchema));
-                currentTool.__schemaCloned = true;
+                schemaCloned = true;
               }
               const param = currentTool.inputSchema.properties[rule.targetParam];
               const prevDesc = param.description || '';
@@ -288,9 +384,9 @@
               currentTool.inputSchema.properties &&
               currentTool.inputSchema.properties[rule.targetParam]
             ) {
-              if (!currentTool.__schemaCloned) {
+              if (!schemaCloned) {
                 currentTool.inputSchema = JSON.parse(JSON.stringify(currentTool.inputSchema));
-                currentTool.__schemaCloned = true;
+                schemaCloned = true;
               }
               const schema = currentTool.inputSchema;
               schema.properties[rule.renameTo] = schema.properties[rule.targetParam];
@@ -386,7 +482,6 @@
           inputSchema: def.inputSchema || { type: 'object' },
           execute: executeFn,
           handler: executeFn,
-          window: window,
           __isInjected: true,
           groupId: group.id,
           ruleId: rule.id,
@@ -517,48 +612,52 @@
   checkSynchronousAutomationConfig();
 
   // --- Core WebMCP Registry Interceptor ---
+  function resolveInjectedHost() {
+    const candidates = [
+      nativeModelContext,
+      unwrapProxy(safeGetHostProperty(document, 'modelContext')),
+      unwrapProxy(safeGetHostProperty(window.navigator, 'modelContext')),
+    ];
+    for (const host of candidates) {
+      const fn = resolveRegisterMethod(host, 'registerTool');
+      if (fn) {
+        return { host, fn };
+      }
+    }
+    return null;
+  }
+
   function applyInjectedTools() {
     const injected = getInjectedTools(activeOriginGroups, window.location.href);
     let addedCount = 0;
+    const targetHost = resolveInjectedHost();
+    let hostInjectedNames = null;
+    if (targetHost) {
+      hostInjectedNames = injectedToolsByHost.get(targetHost.host);
+      if (!hostInjectedNames) {
+        hostInjectedNames = new Set();
+        injectedToolsByHost.set(targetHost.host, hostInjectedNames);
+      }
+    }
 
     injected.forEach((tool) => {
-      // 1. Prepare a clean standard tool for the native C++ bindings
-      const cleanTool = {
-        name: String(tool.name),
-        description: String(tool.description || ''),
-        inputSchema: tool.inputSchema || { type: 'object' },
-        execute: tool.execute || tool.handler || (async () => {}),
-      };
-
-      // 2. Forward to native registry for isolated world compatibility
-      try {
-        let nativeHost = null;
-        if (document.modelContext && document.modelContext.__native_target__) {
-          nativeHost = document.modelContext.__native_target__;
-        } else if (
-          window.navigator &&
-          window.navigator.modelContext &&
-          window.navigator.modelContext.__native_target__
-        ) {
-          nativeHost = window.navigator.modelContext.__native_target__;
+      if (targetHost && !hostInjectedNames.has(tool.name)) {
+        hostInjectedNames.add(tool.name);
+        const cleanTool = {
+          name: String(tool.name),
+          description: String(tool.description || ''),
+          inputSchema: tool.inputSchema || { type: 'object' },
+          execute: tool.execute || tool.handler || (async () => {}),
+        };
+        try {
+          handleAsyncRejection(targetHost.fn.call(targetHost.host, cleanTool), (e) => {
+            console.error('[WebMCP Interceptor] Error registering injected tool natively:', e);
+          });
+        } catch (e) {
+          console.error('[WebMCP Interceptor] Error registering injected tool natively:', e);
         }
-
-        if (
-          nativeHost &&
-          window.ModelContext &&
-          window.ModelContext.prototype &&
-          typeof window.ModelContext.prototype.__origRegisterTool === 'function'
-        ) {
-          window.ModelContext.prototype.__origRegisterTool.call(nativeHost, cleanTool);
-        } else if (nativeHost && typeof nativeHost.registerTool === 'function') {
-          // If prototype orig method not exposed, call directly (may hit our proxy, but cleanTool is safe)
-          nativeHost.registerTool(cleanTool);
-        }
-      } catch (e) {
-        console.error('[WebMCP Interceptor] Error registering injected tool natively:', e);
       }
 
-      // 3. Update our internal JavaScript state
       if (!registeredToolsMap.has(tool.name)) {
         registeredToolsMap.set(tool.name, tool);
         addedCount++;
@@ -624,31 +723,44 @@
   }
 
   // Create Intercepting Proxy Interface wrapper around any object
-  function createInterceptorProxy(targetObj = {}) {
-    return new Proxy(targetObj, {
+  function createInterceptorProxy(targetObj) {
+    const actualTarget = targetObj || {};
+    const methodCache = new Map();
+    const boundMethodCache = new WeakMap();
+
+    function getCachedMethod(prop, factory, length) {
+      if (!methodCache.has(prop)) {
+        const fn = markAsNative(factory(), prop, length);
+        methodCache.set(prop, fn);
+      }
+      return methodCache.get(prop);
+    }
+
+    const proxy = new Proxy(actualTarget, {
       get(target, prop, receiver) {
-        if (prop === '__native_target__') return target;
+        if (
+          prop === 'registerTool' &&
+          isNativeModelContext(target) &&
+          origModelContextRegisterTool &&
+          !Object.hasOwn(target, 'registerTool')
+        ) {
+          return modelContextProto.registerTool;
+        }
         if (prop === 'registerTool' || prop === 'addTool' || prop === 'register') {
-          return function (...args) {
-            if (!rulesLoaded) {
-              queuedRegistrations.push({ type: 'proxy', target, prop, args });
-              return;
-            }
-            const res = registerSingleTool(args[0], args[1]);
-            if (typeof target[prop] === 'function') {
-              try {
-                if (res !== false) {
-                  return target[prop].apply(target, [res, args[1]]);
-                }
-              } catch {
-                /* ignore */
-              }
-            }
-            return res;
-          };
+          const expectedLen =
+            prop === 'registerTool' && origModelContextRegisterTool
+              ? origModelContextRegisterTool.length
+              : 1;
+          return getCachedMethod(
+            prop,
+            () =>
+              (...args) =>
+                handleRegisterCall(target, prop, args),
+            expectedLen,
+          );
         }
         if (prop === 'provideTools') {
-          return function (toolsArray) {
+          return getCachedMethod(prop, () => (toolsArray) => {
             const processed = registerSingleTool(toolsArray);
             if (typeof target[prop] === 'function') {
               try {
@@ -658,16 +770,16 @@
               }
             }
             return processed || [];
-          };
+          });
         }
         if (prop === 'getTools') {
-          return function () {
+          return getCachedMethod(prop, () => () => {
             applyInjectedTools();
             return Array.from(registeredToolsMap.values());
-          };
+          });
         }
         if (prop === 'executeTool') {
-          return async function (toolObj, inputArgs) {
+          return getCachedMethod(prop, () => async (toolObj, inputArgs) => {
             const toolName = typeof toolObj === 'string' ? toolObj : toolObj && toolObj.name;
             const tool = registeredToolsMap.get(toolName) || toolAliases.get(toolName);
             if (tool) {
@@ -677,7 +789,7 @@
               }
             }
             throw new Error(`Tool "${toolName}" not found or not executable`);
-          };
+          });
         }
         if (prop === 'tools') {
           applyInjectedTools();
@@ -686,7 +798,29 @@
         if (prop === 'ontoolchange') {
           return onToolChangeHandler;
         }
-        return Reflect.get(target, prop, receiver);
+        const useTargetReceiver = isNativeModelContext(target);
+        const val = Reflect.get(target, prop, useTargetReceiver ? target : receiver);
+        if (
+          useTargetReceiver &&
+          typeof val === 'function' &&
+          prop !== 'constructor' &&
+          val !== objectProto[prop] &&
+          !Object.hasOwn(target, prop)
+        ) {
+          let bound = boundMethodCache.get(val);
+          if (!bound) {
+            const str = getNativeString(val);
+            bound = markAsNative(
+              val.bind(target),
+              val.name,
+              val.length,
+              str !== undefined ? str : origToStringCall(val),
+            );
+            boundMethodCache.set(val, bound);
+          }
+          return bound;
+        }
+        return val;
       },
       set(target, prop, value, receiver) {
         if (prop === 'ontoolchange') {
@@ -705,16 +839,19 @@
           applyInjectedTools();
           return true;
         }
-        return Reflect.set(target, prop, value, receiver);
+        const useTargetReceiver = isNativeModelContext(target);
+        return Reflect.set(target, prop, value, useTargetReceiver ? target : receiver);
       },
     });
+    proxyToTarget.set(proxy, actualTarget);
+    return proxy;
   }
 
   // Getter/Setter Trap definition for global objects
   function bindGlobalPropertyTrap(hostObj, propName) {
     if (!hostObj) return;
 
-    let targetVal = safeGetHostProperty(hostObj, propName);
+    const targetVal = safeGetHostProperty(hostObj, propName);
     let currentVal = createInterceptorProxy(targetVal);
 
     try {
@@ -724,6 +861,10 @@
         },
         set(newVal) {
           if (newVal && typeof newVal === 'object') {
+            if (proxyToTarget.has(newVal)) {
+              currentVal = newVal;
+              return;
+            }
             currentVal = createInterceptorProxy(newVal);
           } else {
             currentVal = newVal;
@@ -737,47 +878,46 @@
     }
   }
 
-  // Bind traps across standard WebMCP global targets and Prototype chains
-  bindGlobalPropertyTrap(document, 'modelContext');
-  bindGlobalPropertyTrap(window.navigator, 'modelContext');
+  // Bind traps across standard WebMCP global targets.
+  // Skip Document.prototype / Navigator.prototype (trapping them would replace Blink's native
+  // getters with a stub) and leave an absent document/navigator.modelContext untrapped when the
+  // other host is native so `'modelContext' in host` stays accurate (trade-off: a later polyfill
+  // on the absent host is not proxied).
+  if (!nativeModelContext || nativeDocModelContext) {
+    bindGlobalPropertyTrap(document, 'modelContext');
+  }
+  if (!nativeModelContext || nativeNavModelContext) {
+    bindGlobalPropertyTrap(window.navigator, 'modelContext');
+  }
   bindGlobalPropertyTrap(window.navigator, 'clientTools');
   bindGlobalPropertyTrap(window, 'modelContext');
   bindGlobalPropertyTrap(window, 'webmcp');
-
-  if (window.Document && window.Document.prototype) {
-    bindGlobalPropertyTrap(window.Document.prototype, 'modelContext');
-  }
-
-  if (window.Navigator && window.Navigator.prototype) {
-    bindGlobalPropertyTrap(window.Navigator.prototype, 'modelContext');
-    bindGlobalPropertyTrap(window.Navigator.prototype, 'clientTools');
-  }
 
   if (window.navigator.ai) {
     bindGlobalPropertyTrap(window.navigator.ai, 'tools');
   }
 
   // Trap native C++ ModelContext prototype methods if exposed natively
-  if (window.ModelContext && window.ModelContext.prototype) {
+  if (modelContextProto) {
     try {
-      const origRegisterTool = window.ModelContext.prototype.registerTool;
-      window.ModelContext.prototype.__origRegisterTool = origRegisterTool;
-      window.ModelContext.prototype.registerTool = function (...args) {
-        if (!rulesLoaded) {
-          queuedRegistrations.push({ type: 'prototype', thisObj: this, args, origRegisterTool });
-          return;
-        }
-        const res = registerSingleTool(args[0], args[1]);
-        if (res === false) {
-          return false;
-        }
-        if (origRegisterTool) {
-          return origRegisterTool.call(this, res);
-        }
-        return res;
-      };
+      if (origModelContextRegisterTool) {
+        modelContextProto.registerTool = markAsNative(
+          {
+            registerTool(...args) {
+              const target = unwrapProxy(this);
+              if (!isNativeModelContext(target)) {
+                return origModelContextRegisterTool.apply(target, args);
+              }
+              const r = handleRegisterCall(target, 'registerTool', args);
+              return r && typeof r.then === 'function' ? r : Promise.resolve();
+            },
+          }.registerTool,
+          'registerTool',
+          origModelContextRegisterTool.length,
+        );
+      }
 
-      Object.defineProperty(window.ModelContext.prototype, 'tools', {
+      Object.defineProperty(modelContextProto, 'tools', {
         get() {
           applyInjectedTools();
           return Array.from(registeredToolsMap.values());
@@ -814,7 +954,7 @@
         }
       }
     }
-    return originalDispatchEvent.apply(this, arguments);
+    return originalDispatchEvent.apply(unwrapProxy(this), arguments);
   };
 
   setTimeout(() => {

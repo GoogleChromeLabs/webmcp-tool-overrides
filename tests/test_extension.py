@@ -28,6 +28,12 @@ mock_rules = []
 
 class MockServerRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            self.wfile.write(b'<html><body><h1>WebMCP Test</h1></body></html>')
+            return
         if self.path == '/webmcp-rules.json':
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -58,6 +64,7 @@ def driver():
     
     chrome_options.add_argument(f"--disable-extensions-except={extension_path}")
     chrome_options.add_argument(f"--load-extension={extension_path}")
+    chrome_options.add_argument("--enable-features=WebMCP")
     chrome_options.add_argument("--no-sandbox")
     chrome_options.add_argument("--disable-dev-shm-usage")
     if os.environ.get('CI'):
@@ -640,4 +647,141 @@ def test_rewrite_param_desc(driver, mock_server):
     assert weather_tool is not None
     assert 'city' in weather_tool['inputSchema']['properties']
     assert weather_tool['inputSchema']['properties']['city']['description'] == 'City name (e.g. London)'
+    assert '__schemaCloned' not in weather_tool
 
+def test_native_tostring_and_proxy_forwarding(driver, mock_server):
+    set_rules([
+        {"actionType": "block", "targetToolName": "blocked_forward"},
+        {"actionType": "rename", "targetToolName": "orig_forward", "renameTo": "renamed_forward"},
+        {"actionType": "inject", "injectedTool": {
+            "name": "injected_calc", "description": "Injected", "handlerType": "js_script", "customScript": "() => ({ ok: true })",
+        }},
+    ])
+    driver.get("data:text/html,<html><body><h1>Native toString and Forwarding</h1></body></html>")
+
+    result = driver.execute_async_script("""
+        const done = arguments[arguments.length - 1];
+        (async () => {
+            const w = Function.prototype.toString;
+            const f = window.document.modelContext || window.navigator.modelContext;
+            let nonFnTypeError = false;
+            try { w.call({}); } catch (e) { nonFnTypeError = e instanceof TypeError; }
+
+            const forwarded = [];
+            const record = (method, tool, argCount, opts) => forwarded.push({ method, tool, argCount, opts: opts || null });
+            window.webmcp = Object.create({
+                registerTool(tool, opts) {
+                    if (tool.name === 'throw_tool') throw new RangeError('sync boom');
+                    record('registerTool', tool, arguments.length, opts);
+                    return Promise.resolve({ forwarded: true, name: tool.name });
+                },
+                addTool(tool, opts) { record('addTool', tool, arguments.length, opts); return 'added_ok'; },
+            });
+            const wm = window.webmcp;
+            window.webmcp = wm;
+
+            const blockedReturn = wm.registerTool({ name: 'blocked_forward', description: 'Blocked' });
+            const regResolved = await wm.registerTool(
+                { name: 'orig_forward', description: 'Desc', annotations: { readOnlyHint: true }, groupId: 'g1', ruleId: 'r1' },
+                { signal: { aborted: false } },
+            );
+            const strResolved = await wm.registerTool('str_tool', { description: 'Str' }, { signal: { aborted: true } });
+            const addReturn = wm.addTool({ name: 'added_tool', description: 'Add' });
+            let syncThrow = null;
+            try { wm.registerTool({ name: 'throw_tool', description: 'Throws' }); }
+            catch (e) { syncThrow = `${e.name}:${e.message}`; }
+
+            const tools = f.getTools();
+            const parsedNames = JSON.parse(JSON.stringify(tools)).map((t) => t.name);
+            const lateReceived = [];
+            window.navigator.modelContext = { registerTool(tool) { lateReceived.push(tool); } };
+            window.navigator.modelContext.getTools();
+            window.navigator.modelContext.getTools();
+
+            done({
+                checks: {
+                    nativeToString: w.call(f.registerTool), toStringNative: w.call(w),
+                    fnName: f.registerTool.name, fnLength: f.registerTool.length,
+                    plainSourceOk: w.call(function sample() {}).startsWith('function sample()'), nonFnTypeError,
+                    noDoubleWrap: window.webmcp === wm, blockedReturn, regResolved, strResolved, addReturn, syncThrow,
+                    noWindowProp: tools.every((t) => !('window' in t)),
+                },
+                forwarded, parsedNames,
+                lateReceived: lateReceived.map((t) => ({ name: t.name, keys: Object.keys(t).sort() })),
+            });
+        })().catch((err) => done({ error: String(err) }));
+    """)
+
+    assert 'error' not in result
+    assert result['checks'] == {
+        'nativeToString': 'function registerTool() { [native code] }', 'toStringNative': 'function toString() { [native code] }',
+        'fnName': 'registerTool', 'fnLength': 1, 'plainSourceOk': True, 'nonFnTypeError': True,
+        'noDoubleWrap': True, 'blockedReturn': False, 'addReturn': 'added_ok', 'syncThrow': 'RangeError:sync boom',
+        'regResolved': {'forwarded': True, 'name': 'renamed_forward'}, 'strResolved': {'forwarded': True, 'name': 'str_tool'},
+        'noWindowProp': True,
+    }
+    assert result['forwarded'] == [
+        {'method': 'registerTool', 'argCount': 2, 'opts': {'signal': {'aborted': False}},
+         'tool': {'name': 'renamed_forward', 'description': 'Desc', 'annotations': {'readOnlyHint': True}, 'groupId': 'g1', 'ruleId': 'r1'}},
+        {'method': 'registerTool', 'tool': {'name': 'str_tool', 'description': 'Str'}, 'argCount': 2, 'opts': {'signal': {'aborted': True}}},
+        {'method': 'addTool', 'tool': {'name': 'added_tool', 'description': 'Add'}, 'argCount': 1, 'opts': None},
+    ]
+    assert {'renamed_forward', 'injected_calc'}.issubset(result['parsedNames']) and 'blocked_forward' not in result['parsedNames']
+    assert result['lateReceived'] == [{'name': 'injected_calc', 'keys': ['description', 'execute', 'inputSchema', 'name']}]
+
+def test_native_model_context_interception(driver, mock_server):
+    set_rules([
+        {"actionType": "block", "targetToolName": "blocked_native"},
+        {"actionType": "rename", "targetToolName": "orig_native", "renameTo": "renamed_native"},
+        {"actionType": "inject", "injectedTool": {
+            "name": "injected_native", "description": "Injected native", "handlerType": "js_script", "customScript": "() => ({ ok: true })",
+        }},
+    ])
+    driver.get("http://127.0.0.1:8999/")
+
+    result = driver.execute_async_script("""
+        const done = arguments[arguments.length - 1];
+        (async () => {
+            if (!window.ModelContext) return done({ skipped: true });
+            const f = window.document.modelContext || window.navigator.modelContext;
+            const blocked = f.registerTool({ name: 'blocked_native', description: 'Blocked', execute: async () => ({}) });
+            const blockedThenable = Boolean(blocked && typeof blocked.then === 'function');
+            await blocked.catch(() => { throw new Error('Blocked registration rejected'); });
+            await f.registerTool({ name: 'orig_native', description: 'Orig', execute: async () => ({ ok: true }) });
+
+            const rawMC = Object.getOwnPropertyDescriptor(Document.prototype, 'modelContext')?.get?.call(document)
+                || Object.getOwnPropertyDescriptor(Navigator.prototype, 'modelContext')?.get?.call(navigator);
+            const nativeNames = (await window.ModelContext.prototype.getTools.call(rawMC)).map((t) => t.name);
+            const parsedNames = JSON.parse(JSON.stringify(f.getTools())).map((t) => t.name);
+
+            const origAEL = EventTarget.prototype.addEventListener;
+            let wrapperCalled = false, listenerFired = false;
+            EventTarget.prototype.addEventListener = function wrappedAEL(...args) { wrapperCalled = true; return origAEL.apply(this, args); };
+            try {
+                const onEv = () => { listenerFired = true; };
+                f.addEventListener('webmcp_test_ev', onEv);
+                f.dispatchEvent(new Event('webmcp_test_ev'));
+                f.removeEventListener('webmcp_test_ev', onEv);
+            } finally { EventTarget.prototype.addEventListener = origAEL; }
+
+            done({
+                checks: {
+                    nativeToString: Function.prototype.toString.call(f.registerTool),
+                    sameAsProto: f.registerTool === window.ModelContext.prototype.registerTool, blockedThenable,
+                    valueOfIsProxy: f.valueOf() === f, hasOwnOther: f.hasOwnProperty.call({ a: 1 }, 'a'),
+                    toStringArray: f.toString.call([]), wrapperCalled, listenerFired,
+                },
+                nativeNames, parsedNames,
+            });
+        })().catch((err) => done({ error: String(err) }));
+    """)
+
+    if result.get('skipped'):
+        pytest.skip("Native WebMCP ModelContext not available in this Chrome build")
+    assert 'error' not in result
+    assert result['checks'] == {
+        'nativeToString': 'function registerTool() { [native code] }', 'sameAsProto': True, 'blockedThenable': True,
+        'valueOfIsProxy': True, 'hasOwnOther': True, 'toStringArray': '[object Array]', 'wrapperCalled': True, 'listenerFired': True,
+    }
+    assert sorted(result['nativeNames']) == ['injected_native', 'renamed_native']
+    assert {'renamed_native', 'injected_native'}.issubset(result['parsedNames'])
