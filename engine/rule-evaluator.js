@@ -43,6 +43,7 @@ export function evaluateToolRegistration(tool, originGroups, currentOrigin) {
 
   const logs = [];
   let isModified = false;
+  let schemaCloned = false;
 
   // Filter matching active origin groups
   const matchingGroups = (originGroups || []).filter((group) => {
@@ -126,9 +127,9 @@ export function evaluateToolRegistration(tool, originGroups, currentOrigin) {
             currentTool.inputSchema.properties &&
             currentTool.inputSchema.properties[rule.targetParam]
           ) {
-            if (!currentTool.__schemaCloned) {
+            if (!schemaCloned) {
               currentTool.inputSchema = JSON.parse(JSON.stringify(currentTool.inputSchema));
-              currentTool.__schemaCloned = true;
+              schemaCloned = true;
             }
             const param = currentTool.inputSchema.properties[rule.targetParam];
             const prevDesc = param.description || '';
@@ -168,9 +169,9 @@ export function evaluateToolRegistration(tool, originGroups, currentOrigin) {
             currentTool.inputSchema.properties &&
             currentTool.inputSchema.properties[rule.targetParam]
           ) {
-            if (!currentTool.__schemaCloned) {
+            if (!schemaCloned) {
               currentTool.inputSchema = JSON.parse(JSON.stringify(currentTool.inputSchema));
-              currentTool.__schemaCloned = true;
+              schemaCloned = true;
             }
             const schema = currentTool.inputSchema;
             schema.properties[rule.renameTo] = schema.properties[rule.targetParam];

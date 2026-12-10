@@ -182,6 +182,7 @@ The extension operates by injecting a `MAIN` world content script at `document_s
 2. **Evaluation**: When a page attempts to register a tool, the interceptor intercepts the call, matches the current `location.origin` against active Origin Groups, and applies matching rules.
 3. **Injection**: Synthetic tools are bound and injected automatically when the environment is initialized.
 4. **Isolated Bridge**: Audit logs are passed from the `MAIN` world to an `ISOLATED` world bridge script, which forwards them to the background Service Worker to update badge counts and store logs safely.
+5. **Conditional `Function.prototype.toString` Compatibility Shim**: On pages with native `window.ModelContext`, the interceptor installs a `Function.prototype.toString` shim alongside its `ModelContext.prototype.registerTool` wrapper while rules are loading or an enabled Origin Group matches the current URL, and restores both if rules load with no match (on repeat loads with cached non-matching rules, neither is patched). This is strictly a compatibility shim for sites performing native-API feature checks, not a way to stay undetected.
 
 ![Architecture Diagram Placeholder](./docs/images/architecture-placeholder.png)
 
